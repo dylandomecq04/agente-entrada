@@ -1,30 +1,22 @@
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
 using AgenteEntrada.Core.Interfaces;
-using Google.Cloud.AIPlatform.V1;
-using Google.Protobuf.Collections;
 using Microsoft.Extensions.Configuration;
 
 namespace AgenteEntrada.Core.Services;
 
-/// <summary>
-/// Cliente que se conecta a Gemini via Vertex AI.
-/// </summary>
 public class ClienteGemini : IClienteLLM
 {
-    private readonly string _projectId;
-    private readonly string _location;
+    private readonly string _apiKey;
     private readonly string _modelo;
-    private readonly PredictionServiceClient _client;
+    private readonly HttpClient _http;
 
     public ClienteGemini(IConfiguration config)
     {
-        _projectId = config["Gemini:ProjectId"] ?? throw new ArgumentException("Gemini:ProjectId no configurado");
-        _location   = config["Gemini:Location"] ?? "us-central1";
-        _modelo     = config["Gemini:Modelo"]   ?? "gemini-1.5-flash";
-
-        _client = new PredictionServiceClientBuilder
-        {
-            Endpoint = $"{_location}-aiplatform.googleapis.com"
-        }.Build();
+        _apiKey = config["Gemini:ApiKey"] ?? throw new ArgumentException("Gemini:ApiKey no configurado");
+        _modelo = config["Gemini:Modelo"] ?? "gemini-1.5-flash";
+        _http = new HttpClient();
     }
 
     public async Task<string> EnviarMensajeAsync(
@@ -32,40 +24,50 @@ public class ClienteGemini : IClienteLLM
         List<(string rol, string contenido)> historial,
         string mensajeUsuario)
     {
-        var endpointName = $"projects/{_projectId}/locations/{_location}/publishers/google/models/{_modelo}";
+        var url = $"https://generativelanguage.googleapis.com/v1beta/models/{_modelo}:generateContent?key={_apiKey}";
 
-        // Construir contenidos del historial
-        var contenidos = new RepeatedField<Content>();
+        var contents = new List<object>();
 
-        // Agregar historial previo
         foreach (var (rol, contenido) in historial)
         {
             var geminiRol = rol == "usuario" ? "user" : "model";
-            contenidos.Add(new Content
+            contents.Add(new
             {
-                Role = geminiRol,
-                Parts = { new Part { Text = contenido } }
+                role = geminiRol,
+                parts = new[] { new { text = contenido } }
             });
         }
 
-        // Agregar mensaje actual del usuario
-        contenidos.Add(new Content
+        contents.Add(new
         {
-            Role = "user",
-            Parts = { new Part { Text = mensajeUsuario } }
+            role = "user",
+            parts = new[] { new { text = mensajeUsuario } }
         });
 
-        var request = new GenerateContentRequest
+        var body = new
         {
-            Model = endpointName,
-            SystemInstruction = new Content
+            system_instruction = new
             {
-                Parts = { new Part { Text = promptSistema } }
+                parts = new[] { new { text = promptSistema } }
             },
-            Contents = { contenidos }
+            contents
         };
 
-        var response = await _client.GenerateContentAsync(request);
-        return response.Candidates[0].Content.Parts[0].Text;
+        var json = JsonSerializer.Serialize(body);
+        var response = await _http.PostAsync(url, new StringContent(json, Encoding.UTF8, "application/json"));
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var error = await response.Content.ReadAsStringAsync();
+            throw new HttpRequestException($"Error {(int)response.StatusCode}: {error}");
+        }
+
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+        return result
+            .GetProperty("candidates")[0]
+            .GetProperty("content")
+            .GetProperty("parts")[0]
+            .GetProperty("text")
+            .GetString() ?? string.Empty;
     }
 }
